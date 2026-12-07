@@ -10,8 +10,6 @@
     "id",
     "source",
     "type",
-    "time",
-    "datacontenttype",
     "data"
   ],
   "properties": {

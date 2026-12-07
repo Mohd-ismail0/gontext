@@ -1174,11 +1174,9 @@ paths:
     post:
       tags: [MCP]
       operationId: mcpJSONRPC
-      summary: Model Context Protocol JSON-RPC endpoint
+      summary: MCP JSON-RPC over HTTP POST
       description: |
-        Streamable HTTP MCP transport. Requires Authorization bearer token.
-        See also `GET /.well-known/oauth-protected-resource` for OAuth PRM.
-        Tools mirror governed context search/get/brief/intake operations.
+        POST-only JSON-RPC endpoint; GET/SSE, sessions, and resumable streams are not implemented, so this is not the complete Streamable HTTP transport. Requires Authorization bearer token. Browser origins must be explicitly listed in MCP_ALLOWED_ORIGINS. See GET /.well-known/oauth-protected-resource for OAuth PRM.
       responses:
         "200":
           description: JSON-RPC response
@@ -1957,7 +1955,7 @@ components:
       type: object
       description: CloudEvents 1.0 structured mode. See contracts/jsonschema/event-envelope.json.
       additionalProperties: true
-      required: [specversion, id, source, type, time, datacontenttype, data]
+      required: [specversion, id, source, type, data]
       properties:
         specversion:
           type: string
