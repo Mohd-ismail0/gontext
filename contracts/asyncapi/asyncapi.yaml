@@ -266,7 +266,7 @@ components:
     CloudEventEnvelope:
       type: object
       description: Aligns with contracts/jsonschema/event-envelope.json
-      required: [specversion, id, source, type, time, datacontenttype, data]
+      required: [specversion, id, source, type, data]
       additionalProperties: true
       properties:
         specversion:
@@ -278,7 +278,7 @@ components:
           type: string
         type:
           type: string
-          pattern: "^com\\.contextfabric\\.ingest\\.[a-z0-9_.]+\\.v[0-9]+$"
+          pattern: "^com\\.contextfabric\\.(ingest|lifecycle)\\.[a-z0-9_.]+\\.v[0-9]+$"
         time:
           type: string
           format: date-time

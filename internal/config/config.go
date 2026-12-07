@@ -136,6 +136,7 @@ type MCPConfig struct {
 	AuthorizationServers  []string
 	ScopesSupported       []string
 	ResourceDocumentation string
+	AllowedOrigins        []string
 }
 
 var placeholderValues = map[string]struct{}{
@@ -308,6 +309,7 @@ func LoadFromEnv() (Config, error) {
 			AuthorizationServers:  splitCSV(firstEnv("", "MCP_AUTHORIZATION_SERVERS", "OIDC_ISSUER")),
 			ScopesSupported:       splitCSV(env("MCP_SCOPES_SUPPORTED", "context:search,context:read,context:request_access")),
 			ResourceDocumentation: env("MCP_RESOURCE_DOCUMENTATION", "https://docs.context-fabric.io/mcp"),
+			AllowedOrigins:        splitCSV(env("MCP_ALLOWED_ORIGINS", "")),
 		},
 	}
 

@@ -18,6 +18,7 @@ type PRMConfig struct {
 	AuthorizationServers  []string
 	ScopesSupported       []string
 	ResourceDocumentation string
+	AllowedOrigins        []string
 }
 
 // Server is a read-only MCP adapter over ApplicationService (JSON-RPC over HTTP).
@@ -45,8 +46,12 @@ func PRMFromEnv() PRMConfig {
 		AuthorizationServers:  servers,
 		ScopesSupported:       scopes,
 		ResourceDocumentation: envOr("MCP_RESOURCE_DOCUMENTATION", "https://docs.context-fabric.io/mcp"),
+		AllowedOrigins:        splitCSV(os.Getenv("MCP_ALLOWED_ORIGINS")),
 	}
 }
+
+// ConfigurePRM replaces deployment-configured metadata and origin policy.
+func (s *Server) ConfigurePRM(cfg PRMConfig) { s.PRM = cfg }
 
 // Handler returns the MCP JSON-RPC endpoint handler (POST /mcp).
 func (s *Server) Handler() http.Handler {
@@ -92,6 +97,16 @@ func (s *Server) ProtectedResourceMetadata(r *http.Request) map[string]any {
 	return out
 }
 
+// ProtectedResourceMetadataHandler serves RFC 9728 metadata with configured CORS.
+func (s *Server) ProtectedResourceMetadataHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.applyOrigin(w, r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.ProtectedResourceMetadata(r))
+}
+
 // WWWAuthenticate builds the RFC 9728 challenge for 401 responses.
 func (s *Server) WWWAuthenticate(r *http.Request) string {
 	meta := s.ProtectedResourceMetadata(r)
@@ -119,73 +134,144 @@ type rpcError struct {
 	Data    any    `json:"data,omitempty"`
 }
 
-var supportedProtocolVersions = []string{"2024-11-05", "2025-03-26"}
+var supportedProtocolVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+
+const latestProtocolVersion = "2025-11-25"
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		s.HandleOptions(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Origin validation for browser-based clients (MCP Streamable HTTP guidance).
-	if origin := r.Header.Get("Origin"); origin != "" {
-		if !originAllowed(origin) {
-			writeUnauthorized(w, r, s, "origin not allowed")
-			return
-		}
+	if !s.applyOrigin(w, r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if version := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); version != "" && !supportedProtocolVersion(version) {
+		http.Error(w, "unsupported MCP protocol version", http.StatusBadRequest)
+		return
 	}
 	raw := r.Header.Get("Authorization")
 	if strings.TrimSpace(raw) == "" {
 		writeUnauthorized(w, r, s, "unauthorized")
 		return
 	}
-
 	var req rpcRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeRPC(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return
 	}
-	if req.JSONRPC == "" {
-		req.JSONRPC = "2.0"
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "invalid request"}})
+		return
 	}
-
 	creds := bearerCreds(r)
 	orgID := r.Header.Get("X-Organization-Id")
 	if orgID == "" {
 		orgID = r.URL.Query().Get("org_id")
 	}
-
 	switch req.Method {
 	case "initialize":
-		proto := "2024-11-05"
-		var initParams struct {
+		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
-		_ = json.Unmarshal(req.Params, &initParams)
-		if initParams.ProtocolVersion != "" {
-			for _, v := range supportedProtocolVersions {
-				if v == initParams.ProtocolVersion {
-					proto = v
-					break
-				}
-			}
+		if err := json.Unmarshal(req.Params, &params); err != nil || params.ProtocolVersion == "" {
+			writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "initialize requires protocolVersion"}})
+			return
 		}
-		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
-			"protocolVersion": proto,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "context-fabric", "version": "1.0.0"},
-		}})
+		proto := latestProtocolVersion
+		if supportedProtocolVersion(params.ProtocolVersion) {
+			proto = params.ProtocolVersion
+		}
+		w.Header().Set("MCP-Protocol-Version", proto)
+		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"protocolVersion": proto, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "context-fabric", "version": "1.0.0"}, "instructions": "Context Fabric exposes policy-gated organizational context. Retrieval tools are read-only; context.request_access creates an audited pending access request. Always supply the authorized organization_id and purpose. Skills do not grant access."}})
+	case "ping":
+		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 	case "tools/list", "tools.list":
+		w.Header().Set("MCP-Protocol-Version", effectiveProtocolVersion(r))
 		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": ToolDescriptors()}})
 	case "tools/call", "tools.call":
+		w.Header().Set("MCP-Protocol-Version", effectiveProtocolVersion(r))
 		result, err := s.callTool(r, creds, orgID, req.Params)
 		if err != nil {
 			writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: toolErrorResult(err)})
 			return
 		}
 		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+	case "notifications/initialized", "notifications/cancelled", "notifications/progress", "notifications/roots/list_changed", "notifications/elicitation/complete":
+		w.WriteHeader(http.StatusAccepted)
 	default:
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found"}})
 	}
+}
+
+// HandleOptions applies narrow, credential-free browser preflight policy.
+func (s *Server) HandleOptions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", "Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || !s.originAllowed(origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	method := strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))
+	allowedMethod := http.MethodPost
+	if r.URL.Path == "/.well-known/oauth-protected-resource" {
+		allowedMethod = http.MethodGet
+	}
+	if method != "" && method != allowedMethod {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Allow-Methods", allowedMethod+", OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-API-Key, X-Organization-Id, MCP-Protocol-Version")
+	w.Header().Set("Access-Control-Expose-Headers", "MCP-Protocol-Version, WWW-Authenticate, X-Request-ID")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) applyOrigin(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Add("Vary", "Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if !s.originAllowed(origin) {
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Expose-Headers", "MCP-Protocol-Version, WWW-Authenticate, X-Request-ID")
+	return true
+}
+func (s *Server) originAllowed(origin string) bool {
+	for _, allowed := range s.PRM.AllowedOrigins {
+		if allowed != "*" && strings.EqualFold(strings.TrimSpace(allowed), origin) {
+			return true
+		}
+	}
+	return false
+}
+func supportedProtocolVersion(version string) bool {
+	for _, supported := range supportedProtocolVersions {
+		if supported == version {
+			return true
+		}
+	}
+	return false
+}
+func effectiveProtocolVersion(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); v != "" {
+		return v
+	}
+	return "2025-03-26"
 }
 
 func writeUnauthorized(w http.ResponseWriter, r *http.Request, s *Server, msg string) {
@@ -287,11 +373,11 @@ func ToolDescriptors() []map[string]any {
 }
 
 func tool(name, desc string, schema map[string]any) map[string]any {
-	return map[string]any{
-		"name":        name,
-		"description": desc,
-		"inputSchema": schema,
-	}
+	readOnly := name != "context.request_access"
+	titles := map[string]string{"context.search": "Search organizational context", "context.get": "Get organizational context", "context.brief": "Get a context brief", "context.graph": "Explore context relationships", "context.request_access": "Request context access"}
+	return map[string]any{"name": name, "title": titles[name], "description": desc, "inputSchema": schema,
+		"outputSchema": map[string]any{"type": "object", "additionalProperties": true},
+		"annotations":  map[string]any{"readOnlyHint": readOnly, "destructiveHint": false, "idempotentHint": readOnly, "openWorldHint": false}}
 }
 
 func (s *Server) callTool(r *http.Request, creds ports.Credentials, orgID string, params json.RawMessage) (map[string]any, error) {
@@ -306,6 +392,9 @@ func (s *Server) callTool(r *http.Request, creds ports.Credentials, orgID string
 		p.Arguments = map[string]any{}
 	}
 	if v, ok := p.Arguments["organization_id"].(string); ok && v != "" {
+		if orgID != "" && orgID != v {
+			return nil, platform.ErrValidation("organization_id conflicts with the request organization context")
+		}
 		orgID = v
 	}
 	if orgID == "" {
@@ -383,9 +472,14 @@ func toolResult(v any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var structured any
+	if err := json.Unmarshal(raw, &structured); err != nil {
+		return nil, err
+	}
 	return map[string]any{
-		"content": []map[string]any{{"type": "text", "text": string(raw)}},
-		"isError": false,
+		"content":           []map[string]any{{"type": "text", "text": string(raw)}},
+		"structuredContent": structured,
+		"isError":           false,
 	}, nil
 }
 
@@ -445,19 +539,6 @@ func scopesOf(creds ports.Credentials) []string {
 		return nil
 	}
 	return strings.Fields(creds.Extra["scopes"])
-}
-
-func originAllowed(origin string) bool {
-	allow := strings.TrimSpace(os.Getenv("MCP_ALLOWED_ORIGINS"))
-	if allow == "" || allow == "*" {
-		return true
-	}
-	for _, o := range splitCSV(allow) {
-		if strings.EqualFold(o, origin) {
-			return true
-		}
-	}
-	return false
 }
 
 func strArg(m map[string]any, k string) string {

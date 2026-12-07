@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -47,12 +48,15 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) SetReady(v bool) { s.ready = v }
 
 func (s *Server) routes() {
+	s.MCP.ConfigurePRM(mcp.PRMFromEnv())
 	s.Mux.HandleFunc("GET /health/live", s.handleLive)
 	s.Mux.HandleFunc("GET /health/startup", s.handleStartup)
 	s.Mux.HandleFunc("GET /health/ready", s.handleReady)
 	s.Mux.HandleFunc("GET /v1/system/version", s.handleVersion)
 	s.Mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handlePRM)
-	s.Mux.Handle("POST /mcp", s.authHandler(s.MCP.Handler()))
+	s.Mux.HandleFunc("OPTIONS /.well-known/oauth-protected-resource", s.MCP.HandleOptions)
+	s.Mux.Handle("OPTIONS /mcp", http.HandlerFunc(s.MCP.HandleOptions))
+	s.Mux.Handle("POST /mcp", s.MCP.Handler())
 
 	s.Mux.HandleFunc("POST /v1/organizations/{orgId}/bootstrap", s.auth(s.handleBootstrap))
 	s.Mux.HandleFunc("GET /v1/organizations/{orgId}/status", s.auth(s.handleOrgStatus))
@@ -156,7 +160,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handlePRM(w http.ResponseWriter, r *http.Request) {
 	if s.MCP != nil {
-		writeJSON(w, http.StatusOK, s.MCP.ProtectedResourceMetadata(r))
+		s.MCP.ProtectedResourceMetadataHandler(w, r)
 		return
 	}
 	writeJSON(w, http.StatusOK, mcp.ProtectedResourceMetadata(r))
@@ -445,12 +449,42 @@ func parseIntakeEvent(raw []byte, idempotencyFallback string) (ports.IntakeEvent
 	return event, payload
 }
 
+func validateCloudEventEnvelope(raw []byte) error {
+	var event struct {
+		SpecVersion     string         `json:"specversion"`
+		ID              string         `json:"id"`
+		Source          string         `json:"source"`
+		Type            string         `json:"type"`
+		DataContentType string         `json:"datacontenttype"`
+		Data            map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return platform.ErrValidation("invalid CloudEvent JSON")
+	}
+	if event.SpecVersion != "1.0" || strings.TrimSpace(event.ID) == "" || strings.TrimSpace(event.Source) == "" || strings.TrimSpace(event.Type) == "" || event.Data == nil {
+		return platform.ErrValidation("CloudEvent requires specversion=1.0, id, source, type, and data")
+	}
+	if !ingestCloudEventType.MatchString(event.Type) {
+		return platform.ErrValidation("CloudEvent type must match the supported com.contextfabric.ingest.*.vN format")
+	}
+	if event.DataContentType != "" && event.DataContentType != "application/json" {
+		return platform.ErrValidation("CloudEvent datacontenttype must be application/json when provided")
+	}
+	return nil
+}
+
+var ingestCloudEventType = regexp.MustCompile(`^com\.contextfabric\.ingest\.[a-z0-9_.]+\.v[0-9]+$`)
+
 func (s *Server) handleIntake(w http.ResponseWriter, r *http.Request) {
 	orgID := r.PathValue("orgId")
 	creds := bearerCreds(r)
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writeErr(w, platform.ErrValidation("unable to read body"))
+		return
+	}
+	if err := validateCloudEventEnvelope(raw); err != nil {
+		writeErr(w, err)
 		return
 	}
 	event, payload := parseIntakeEvent(raw, r.Header.Get("Idempotency-Key"))
@@ -505,6 +539,10 @@ func (s *Server) handleIntakeBatch(w http.ResponseWriter, r *http.Request) {
 	skip := r.Header.Get("X-Context-Fabric-Skip-HMAC") == "1" && allowSkipHMAC()
 	reqs := make([]app.IntakeRequest, 0, len(events))
 	for _, evRaw := range events {
+		if err := validateCloudEventEnvelope(evRaw); err != nil {
+			writeErr(w, err)
+			return
+		}
 		event, payload := parseIntakeEvent(evRaw, r.Header.Get("Idempotency-Key"))
 		sid := sourceID
 		if sid == "" {
